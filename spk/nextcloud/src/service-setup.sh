@@ -1,4 +1,4 @@
-# Nextcloud service setup for DSM 7 with PHP 8.3
+# Nextcloud service setup for DSM 7 with PHP 8.4
 SVC_BACKGROUND=y
 SVC_WRITE_PID=y
 
@@ -7,14 +7,14 @@ WEB_ROOT="${WEB_DIR}/${SYNOPKG_PKGNAME}"
 NEXTCLOUD_VERSION="${SYNOPKG_PKGVER%%-*}"
 NEXTCLOUD_ARCHIVE="nextcloud-${NEXTCLOUD_VERSION}.tar.bz2"
 NEXTCLOUD_URL="https://download.nextcloud.com/server/releases/${NEXTCLOUD_ARCHIVE}"
-NEXTCLOUD_SHA256="5c1052f860b35aa56b24bc2613a6bea0c22313b9fbd02bb0247c1f0b9dbf77d2"
+NEXTCLOUD_SHA256="58401440ce81b7f8d445a8c2a8027572b616ef83592f96b121fd15ec8a1aed35"
 
 if [ -z "${SYNOPKG_PKGTMP}" ]; then
     SYNOPKG_PKGTMP="${SYNOPKG_PKGDEST_VOL}/@tmp"
 fi
 
 # PHP CLI used for all maintenance tasks
-PHP_BIN="/usr/local/bin/php83"
+PHP_BIN="/usr/local/bin/php84"
 MYSQL="/usr/local/mariadb10/bin/mysql"
 MYSQLDUMP="/usr/local/mariadb10/bin/mysqldump"
 MYSQL_DATABASE="${SYNOPKG_PKGNAME}"

@@ -1,13 +1,12 @@
 SPK_NAME = duplicity
-SPK_VERS = 3.0.5.1
-SPK_REV = 13
+SPK_VERS = 3.2.2
+SPK_REV = 15
 SPK_ICON = src/duplicity.png
 
-# protobuf: missing atomics support 
-# /upb/port/atomic.h:35:23: fatal error: stdatomic.h: No such file or directory
-UNSUPPORTED_ARCHS = $(ARMv7L_ARCHS) $(ARMv5_ARCHS) $(OLD_PPC_ARCHS)
+# The protobuf wheel includes stdatomic.h (upb/port/atomic.h), which gcc ships from 4.9 on.
+MIN_GCC_VERSION = 4.9
 
-PYTHON_PACKAGE = python312
+PYTHON_PACKAGE = python314
 SPK_DEPENDS = "gnupg>=2.1.6"
 WHEELS = src/requirements-crossenv.txt src/requirements-pure.txt
 
@@ -17,7 +16,7 @@ MAINTAINER = SynoCommunity
 DESCRIPTION = Encrypted bandwidth-efficient backup using the rsync algorithm. Also contains duply wrapper script (duply is supported only for DSM >= 6.0).
 STARTABLE = no
 DISPLAY_NAME = Duplicity
-CHANGELOG = "1. Update duplicity to v3.0.5.1."
+CHANGELOG = "Update duplicity to v3.2.2."
 
 HOMEPAGE = https://duplicity.gitlab.io/duplicity-web/
 LICENSE  = GPLv2
@@ -42,7 +41,9 @@ DEPENDS += cross/openssl3
 DEPENDS += cross/libxml2
 DEPENDS += cross/libxslt
 ifeq ($(call version_lt, $(TC_GCC), 5.0),1)
-WHEELS_CFLAGS += [lxml] -std=c11
+# Cython 3.1 atomics detection chokes GCC 4.x preprocessors; lxml runs
+# fine without them (non-atomic fallback).
+WHEELS_CFLAGS += [lxml] -std=c11 -DCYTHON_ATOMICS=0
 endif
 
 # [protobuf]
@@ -61,4 +62,11 @@ DEPENDS += cross/libyaml
 #   - To be built last
 DEPENDS += python/duplicity
 
+POST_SERVICE_TARGET = duplicity_extra_install
+
 include ../../mk/spksrc.spk-meta.mk
+
+.PHONY: duplicity_extra_install
+duplicity_extra_install:
+	@$(MSG) Substituting PYTHON_PACKAGE in service-setup
+	@sed -i 's|@@PYTHON_PACKAGE@@|$(PYTHON_PACKAGE)|g' $(WORK_DIR)/scripts/service-setup

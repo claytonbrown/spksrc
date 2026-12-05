@@ -1,16 +1,7 @@
-PKG_NAME = bat-main
-
-OPTIONAL_DEPENDS  = cross/bat-latest
-OPTIONAL_DEPENDS += cross/bat-0.25
-
-UNSUPPORTED_ARCHS = $(OLD_PPC_ARCHS)
+PKG_NAME = bat-virtual
 
 include ../../mk/spksrc.common.mk
 
-ifeq ($(findstring $(ARCH),$(ARMv5_ARCHS) $(PPC_ARCHS)),$(ARCH))
-DEPENDS = cross/bat-0.25
-else
-DEPENDS = cross/bat-latest
-endif
+$(call depend,cross/bat-latest|cross/bat-0.25)
 
-include ../../mk/spksrc.main-depends.mk
+include ../../mk/spksrc.cross-virtual.mk

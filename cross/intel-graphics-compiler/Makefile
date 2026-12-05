@@ -10,7 +10,8 @@ HOMEPAGE = https://github.com/oneapi-src/level-zero
 COMMENT  = This project is part of the larger oneAPI project and contains copies of the Level Zero Specification API C/C++ header files, Level Zero Loader, Level Zero Validation Layer and Level Zero Tracing Layer
 LICENSE  = MIT
 
-REQUIRED_MIN_DSM = 7.1
+# Needs gcc >= 7.5: needs C++17, i.e. gcc 7 or newer.
+MIN_GCC_VERSION = 7.5
 UNSUPPORTED_ARCHS = $(ARM_ARCHS) $(PPC_ARCHS) $(i686_ARCHS)
 
 # -----------------------------------------------------------------------------
@@ -39,36 +40,31 @@ igc_post_extract_target:
 # CMake arguments
 # -----------------------------------------------------------------------------
 # [llvm]
-CMAKE_ARGS += -DIGC_OPTION__LLVM_MODE=Prebuilds
-CMAKE_ARGS += -DLLVM_DIR=$(STAGING_INSTALL_PREFIX)/lib/cmake/llvm
+CONFIGURE_ARGS += -DIGC_OPTION__LLVM_MODE=Prebuilds
+CONFIGURE_ARGS += -DLLVM_DIR=$(STAGING_INSTALL_PREFIX)/lib/cmake/llvm
 
 # [Khronos-SPIRV-Headers]
-CMAKE_ARGS += -DIGC_BUILD__SPIRV_ENABLED=ON
-CMAKE_ARGS += -DIGC_OPTION__USE_PREINSTALLED_SPIRV_HEADERS='ON'
+CONFIGURE_ARGS += -DIGC_BUILD__SPIRV_ENABLED=ON
+CONFIGURE_ARGS += -DIGC_OPTION__USE_PREINSTALLED_SPIRV_HEADERS='ON'
 
 # [Khronos-SPIRV-Tools]
-CMAKE_ARGS += -DIGC_OPTION__SPIRV_TOOLS_MODE='Prebuilds'
+CONFIGURE_ARGS += -DIGC_OPTION__SPIRV_TOOLS_MODE='Prebuilds'
 
 # [vc-intrinsics]
-CMAKE_ARGS += -DIGC_BUILD__VC_ENABLED=ON
-CMAKE_ARGS += -DIGC_OPTION__VC_INTRINSICS_MODE='Prebuilds'
+CONFIGURE_ARGS += -DIGC_BUILD__VC_ENABLED=ON
+CONFIGURE_ARGS += -DIGC_OPTION__VC_INTRINSICS_MODE='Prebuilds'
 
 # -----------------------------------------------------------------------------
 # Access to native/llvm-14.0 spcific binaries
 # -----------------------------------------------------------------------------
-CMAKE_ARGS += -DCLANG_EXE=$(LLVM_BIN_DIR)/clang
-CMAKE_ARGS += -DLLVM_AS_EXE=$(LLVM_BIN_DIR)/llvm-as
-CMAKE_ARGS += -DLLVM_LINK_EXE=$(LLVM_BIN_DIR)/llvm-link
-CMAKE_ARGS += -DLLVM_OPT_EXE=$(LLVM_BIN_DIR)/opt
+CONFIGURE_ARGS += -DCLANG_EXE=$(LLVM_BIN_DIR)/clang
+CONFIGURE_ARGS += -DLLVM_AS_EXE=$(LLVM_BIN_DIR)/llvm-as
+CONFIGURE_ARGS += -DLLVM_LINK_EXE=$(LLVM_BIN_DIR)/llvm-link
+CONFIGURE_ARGS += -DLLVM_OPT_EXE=$(LLVM_BIN_DIR)/opt
 
 # For native build-time tools to link against LLVM libraries
 # 'CMCLTranslatorTool', 'elf_packager', 'vcb', 'libBiFManager.so', etc.
-CMAKE_ARGS += -DCMAKE_BUILD_RPATH="$(LLVM_LIB_DIR)"
-
-# -----------------------------------------------------------------------------
-# Reduce build-time binary size
-# -----------------------------------------------------------------------------
-GCC_NO_DEBUG_INFO = 1
+CONFIGURE_ARGS += -DCMAKE_BUILD_RPATH="$(LLVM_LIB_DIR)"
 
 # -----------------------------------------------------------------------------
 # Fix warnings-as-errors for stricter compilers (DSM >= 7.2 with GCC 12+)
@@ -86,4 +82,4 @@ include ../../mk/spksrc.cross-cmake.mk
 
 # Requires access to:
 #   Build time (IGC/Release/CMCLTranslatorTool): 'CMCLTranslatorTool', 'elf_packager', 'vcb'
-ENV += PATH=$(CMAKE_BUILD_DIR)/IGC/$(CMAKE_BUILD_TYPE):$$PATH
+ENV += PATH=$(BUILD_DIR)/IGC/$(CMAKE_BUILD_TYPE):$$PATH

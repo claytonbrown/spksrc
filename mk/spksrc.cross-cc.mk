@@ -34,7 +34,7 @@
 # Notes:
 #   - This file is the canonical entry point for cross builds.
 #   - cross-env.mk consumes tc_vars* generated during Stage1.
-#   - Logging is centralized via LOG_WRAPPED for consistent output.
+#   - Logging is centralized via RUNLOG for consistent output.
 #
 ###############################################################################
 # Cross-compilation orchestration overview
@@ -55,10 +55,10 @@
 # │                          cross-stage2                                │
 # │  (package build using cross-env)                                     │
 # │                                                                      │
-# │   spksrc.cross-env.mk                                                │
+# │   spksrc.cross/env-default.mk                                                │
 # │        │                                                             │
 # │        ├─ loads tc_vars.mk (always)                                  │
-# │        ├─ loads tc_vars.<env>.mk based on DEFAULT_ENV                │
+# │        ├─ loads tc_vars.<env>.mk based on TC_VARS_ENV                │
 # │        ├─ exports TC_ENV into ENV                                    │
 # │        │                                                             │
 # │        └─ loads tk_vars.mk (optional)                                │
@@ -98,44 +98,27 @@ endif
 
 .DEFAULT_GOAL := all
 
-# Common directories (must be set after ARCH_SUFFIX)
-include ../../mk/spksrc.directories.mk
 
 # Common makefiles
 include ../../mk/spksrc.common.mk
 
 #####
 
-include ../../mk/spksrc.pre-check.mk
+include ../../mk/spksrc.rules/depend.mk
 
-include ../../mk/spksrc.cross-env.mk
+include ../../mk/spksrc.rules/pre-check.mk
 
-include ../../mk/spksrc.download.mk
+include ../../mk/spksrc.cross/env-default.mk
 
-include ../../mk/spksrc.depend.mk
+include ../../mk/spksrc.rules/dependency.mk
 
-include ../../mk/spksrc.status.mk
+include ../../mk/spksrc.rules/status.mk
 
-checksum: download
-include ../../mk/spksrc.checksum.mk
+# Standard build pipeline (download -> ... -> install)
+include ../../mk/spksrc.build.mk
 
-extract: checksum depend status
-include ../../mk/spksrc.extract.mk
-
-patch: extract
-include ../../mk/spksrc.patch.mk
-
-configure: patch
-include ../../mk/spksrc.configure.mk
-
-compile: configure
-include ../../mk/spksrc.compile.mk
-
-install: compile
-include ../../mk/spksrc.install.mk
-
-plist: install
-include ../../mk/spksrc.plist.mk
+# plist: appended after the shared pipeline (native is not packaged, so it is
+# not part of spksrc.build.mk)
 
 #####
 
@@ -152,8 +135,10 @@ cross-stage1: $(TCVARS_DONE) $(TKVARS_DONE)
 
 ifneq ($(strip $(TC)),)
 $(TCVARS_DONE):
-	@$(MAKE) WORK_DIR=$(TC_WORK_DIR) --no-print-directory -C ../../toolchain/$(TC) toolchain
-	@$(MAKE) WORK_DIR=$(WORK_DIR) --no-print-directory -C ../../toolchain/$(TC) tcvars
+	@$(MAKE) WORK_DIR=$(TC_WORK_DIR) $(FWRD_ARGS) --no-print-directory -C ../../toolchain/$(TC) toolchain
+	@# The selectors decide something here and not above: the toolchain build is shared and
+	@# cookie-locked, so tcvars is where a package's own overlay choice can still show.
+	@$(MAKE) WORK_DIR=$(WORK_DIR) $(FWRD_ARGS) --no-print-directory -C ../../toolchain/$(TC) tcvars
 else
 $(TCVARS_DONE): ;
 endif
@@ -161,8 +146,8 @@ endif
 # $(TK) is only being set if REQUIRE_TOOLKIT=1
 ifneq ($(strip $(TK)),)
 $(TKVARS_DONE):
-	@$(MAKE) WORK_DIR=$(TK_WORK_DIR) --no-print-directory -C ../../toolkit/$(TK) toolkit
-	@$(MAKE) WORK_DIR=$(WORK_DIR) --no-print-directory -C ../../toolkit/$(TK) tkvars
+	@$(MAKE) WORK_DIR=$(TK_WORK_DIR) $(FWRD_ARGS) --no-print-directory -C ../../toolkit/$(TK) toolkit
+	@$(MAKE) WORK_DIR=$(WORK_DIR) $(FWRD_ARGS) --no-print-directory -C ../../toolkit/$(TK) tkvars
 else
 $(TKVARS_DONE): ;
 endif
@@ -181,12 +166,12 @@ cross-stage2: install plist
 .PHONY: all
 all:
 	@mkdir -p $(WORK_DIR)
-	$(call LOG_WRAPPED,cross-stage1)
-	$(call LOG_WRAPPED,cross-stage2)
+	$(call RUNLOG,cross-stage1)
+	$(call RUNLOG,cross-stage2)
 
 ####
 
 ### For arch-* and all-<supported|latest>
-include ../../mk/spksrc.supported.mk
+include ../../mk/spksrc.rules/supported.mk
 
 ####

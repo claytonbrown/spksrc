@@ -74,6 +74,8 @@
 #   REQUIRE_KERNEL_MODULE     Enables packaging/module mode
 #   KERNEL_ARCH_SUFFIX        Derived arch/version suffix
 #   KERNEL_COOKIE             Build completion marker
+#   KERNEL_PCI_SLOT           1 when a model of the platform has a PCIe slot for
+#                             add-in cards; read by spksrc.driver.mk
 #
 # Important Behavioral Differences:
 #   - PKG_NAME and PKG_DIR vary depending on REQUIRE_KERNEL_MODULE
@@ -82,7 +84,7 @@
 #
 # Notes:
 #  - The kernel build is idempotent when guarded by cookies.
-#  - Logging is centralized via LOG_WRAPPED.
+#  - Logging is centralized via RUNLOG.
 #  - cross-env.mk consumes tc_vars* generated during Stage1.
 #  - Kernel source relocation is handled by kernel_post_extract_target.
 #
@@ -106,6 +108,11 @@
 ###############################################################################
 
 # Configure the included makefiles
+# Kernel modules are built with the compiler of the Synology toolchain the kernel
+# was built with: no compiler overlay, whatever local.mk or the command line asks
+override OVERLAY_GCC := 0
+override OVERLAY_BINUTILS := 0
+
 NAME          = $(KERNEL_NAME)
 URLS          = $(KERNEL_DIST_SITE)/$(KERNEL_DIST_NAME)
 COOKIE_PREFIX = $(PKG_NAME)-
@@ -145,13 +152,12 @@ endif
 #####
 
 # Common directories
-include ../../mk/spksrc.directories.mk
 
 ### Include common definitions
 include ../../mk/spksrc.common.mk
 
 ### Include common rules
-include ../../mk/spksrc.common-rules.mk
+include ../../mk/spksrc.rules.mk
 
 # Common kernel variables
 include ../../mk/spksrc.kernel/base.mk
@@ -181,20 +187,20 @@ TC ?= syno$(KERNEL_ARCH_SUFFIX)
 
 #####
 
-include ../../mk/spksrc.cross-env.mk
+include ../../mk/spksrc.cross/env-default.mk
 
-include ../../mk/spksrc.status.mk
+include ../../mk/spksrc.rules/status.mk
 
-include ../../mk/spksrc.download.mk
+include ../../mk/spksrc.build/download.mk
 
 checksum: download
-include ../../mk/spksrc.checksum.mk
+include ../../mk/spksrc.build/checksum.mk
 
 extract: checksum status
-include ../../mk/spksrc.extract.mk
+include ../../mk/spksrc.build/extract.mk
 
 patch: extract
-include ../../mk/spksrc.patch.mk
+include ../../mk/spksrc.build/patch.mk
 
 kernel_configure: patch
 include ../../mk/spksrc.kernel/configure.mk
@@ -206,10 +212,10 @@ install: kernel_module
 include ../../mk/spksrc.kernel/headers.mk
 
 install: kernel_headers
-include ../../mk/spksrc.install.mk
+include ../../mk/spksrc.build/install.mk
 
 plist: install
-include ../../mk/spksrc.plist.mk
+include ../../mk/spksrc.build/plist.mk
 
 # -----------------------------------------------------------------------------
 # Stage1: Toolchain (MANDATORY)
@@ -223,8 +229,8 @@ kernel-stage1: $(TCVARS_DONE)
 
 ifneq ($(strip $(TC)),)
 $(TCVARS_DONE):
-	@$(MAKE) WORK_DIR=$(TC_WORK_DIR) --no-print-directory -C ../../toolchain/$(TC) toolchain
-	@$(MAKE) WORK_DIR=$(WORK_DIR) --no-print-directory -C ../../toolchain/$(TC) tcvars
+	@$(MAKE) WORK_DIR=$(TC_WORK_DIR) $(FWRD_ARGS) --no-print-directory -C ../../toolchain/$(TC) toolchain
+	@$(MAKE) WORK_DIR=$(WORK_DIR) $(FWRD_ARGS) --no-print-directory -C ../../toolchain/$(TC) tcvars
 else
 $(TCVARS_DONE): ;
 endif
@@ -243,16 +249,11 @@ kernel-stage2: install plist
 .PHONY: all
 all:
 	@mkdir -p $(WORK_DIR)
-	$(call LOG_WRAPPED,kernel-stage1)
-	$(call LOG_WRAPPED,kernel-stage2)
+	$(call RUNLOG,kernel-stage1)
+	$(call RUNLOG,kernel-stage2)
 
 ####
 
 .PHONY: kernel_post_extract_target
 kernel_post_extract_target:
 	mv $(WORK_DIR)/$(KERNEL_PREFIX) $(WORK_DIR)/$(PKG_DIR)
-
-####
-
-### For make digests
-include ../../mk/spksrc.generate-digests.mk

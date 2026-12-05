@@ -4,8 +4,8 @@ SPK_VERS_MAJOR_MINOR = $(word 1,$(subst ., ,$(SPK_VERS))).$(word 2,$(subst ., ,$
 SPK_REV = 1
 SPK_ICON = src/python3-pip.png
 
-# Compiler must support std=c++11
-UNSUPPORTED_ARCHS = $(OLD_PPC_ARCHS) $(ARMv5_ARCHS)
+# Python 3.14 needs C11 <stdatomic.h> (and C++11); gcc ships stdatomic.h >= 4.8
+MIN_GCC_VERSION = 4.8
 
 PYTHON_PACKAGE = python314
 
@@ -31,9 +31,10 @@ WHEELS += src/requirements-crossenv.txt
 WHEELS += src/requirements-pure.txt
 
 SERVICE_SETUP = src/service-setup.sh
+POST_SERVICE_TARGET = $(SPK_NAME)_extra_install
 
-OPTIONAL_DEPENDS += python/numpy_1.26
-OPTIONAL_DEPENDS += python/numpy
+OPTIONAL_DEPENDS += python/numpy-1.26
+OPTIONAL_DEPENDS += python/numpy-2.2
 OPTIONAL_DEPENDS += python/numpy-latest
 OPTIONAL_DEPENDS += python/pandas
 OPTIONAL_DEPENDS += python/scipy
@@ -41,8 +42,8 @@ OPTIONAL_DEPENDS += python/scipy
 include ../../mk/spksrc.common.mk
 
 # [borgbackup]
-# Use OpenSSL path as defined by either
-# spksrc.wheel-env.mk or spksrc.spk-meta.mk
+# Use the OpenSSL path from the single source of truth:
+# spksrc.cross/env-default.mk (included via spksrc.cross-cc.mk).
 ENV += BORG_OPENSSL_PREFIX="$(OPENSSL_STAGING_INSTALL_PREFIX)"
 ENV += BORG_LIBACL_PREFIX="$(STAGING_INSTALL_PREFIX)"
 ENV += BORG_LIBB2_PREFIX="$(STAGING_INSTALL_PREFIX)"
@@ -87,11 +88,11 @@ endif
 # [lxml]
 DEPENDS += cross/libxml2
 DEPENDS += cross/libxslt
+WHEELS += lxml==6.1.3
 ifeq ($(call version_lt, $(TC_GCC), 5.0),1)
-WHEELS_CFLAGS += [lxml] -std=c11
-WHEELS += lxml==5.4.0
-else
-WHEELS += lxml==6.0.2
+# Cython 3.1 atomics detection chokes GCC 4.x preprocessors; lxml runs
+# fine without them (non-atomic fallback).
+WHEELS_CFLAGS += [lxml] -std=c11 -DCYTHON_ATOMICS=0
 endif
 
 # [msgpack]
@@ -108,8 +109,8 @@ ENV += MYSQLCLIENT_LDFLAGS="$(LDFLAGS)"
 # version == 1.26 -> NOT officially supported python>3.13
 # version >= 2.3  -> Requires gcc >= 9.4 -> DSM-7.2 (using patch for DSM-7.1 gcc-8.5)
 ifeq ($(call version_ge, $(TC_GCC), 8.5),1)
-DEPENDS += python/numpy_1.26
-DEPENDS += python/numpy
+DEPENDS += python/numpy-1.26
+DEPENDS += python/numpy-2.2
 DEPENDS += python/numpy-latest
 endif
 
@@ -119,11 +120,8 @@ DEPENDS += python/pandas
 endif
 
 # [Pendulum]
-# Needs atomic to build
-# Serves as maturin type python-wheel.mk example
-ifneq ($(findstring $(ARCH),$(ARMv7L_ARCHS)),$(ARCH))
+# Serves as maturin build type example
 DEPENDS += python/pendulum
-endif
 
 # [Pillow]
 DEPENDS += python/pillow
@@ -191,3 +189,8 @@ DEPENDS += python/scipy
 endif
 
 include ../../mk/spksrc.spk-meta.mk
+
+.PHONY: $(SPK_NAME)_extra_install
+$(SPK_NAME)_extra_install:
+	@$(MSG) Substituting PYTHON_PACKAGE in service-setup
+	@sed -i 's|@@PYTHON_PACKAGE@@|$(PYTHON_PACKAGE)|g' $(WORK_DIR)/scripts/service-setup

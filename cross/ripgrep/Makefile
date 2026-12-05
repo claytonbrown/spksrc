@@ -1,23 +1,10 @@
-PKG_NAME = ripgrep-main
+PKG_NAME = ripgrep-virtual
 
-OPTIONAL_DEPENDS  = cross/ripgrep-latest
-OPTIONAL_DEPENDS += cross/ripgrep-14
-
-UNSUPPORTED_ARCHS = $(OLD_PPC_ARCHS)
+# mirrors ripgrep-14, the fallback: refuse before routing to a leaf that would
+MIN_GCC_VERSION = 4.6
 
 include ../../mk/spksrc.common.mk
 
-ifeq ($(findstring $(ARCH),$(ARMv5_ARCHS) $(PPC_ARCHS)),$(ARCH))
-# rustc >= 1.85 required
-DEPENDS += cross/ripgrep-14
-else ifeq ($(findstring $(ARCH),$(i686_ARCHS)),$(ARCH))
-ifeq ($(call version_le, $(TC_GCC), 5.0),1)
-DEPENDS += cross/ripgrep-14
-else
-DEPENDS += cross/ripgrep-latest
-endif
-else
-DEPENDS += cross/ripgrep-latest
-endif
+$(call depend,cross/ripgrep-latest|cross/ripgrep-14)
 
-include ../../mk/spksrc.main-depends.mk
+include ../../mk/spksrc.cross-virtual.mk

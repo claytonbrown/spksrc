@@ -23,6 +23,11 @@ on:
         description: 'Package to build'
         required: true
         default: 'adminer'
+      add_dsm74_builds:
+        description: 'Include DSM 7.4 archs'
+        required: false
+        default: false
+        type: boolean
       add_dsm73_builds:
         description: 'Include DSM 7.3 archs'
         required: false
@@ -73,6 +78,11 @@ on:
         required: false
         default: true
         type: boolean
+      add_noarch_dsm74_builds:
+        description: 'Include noarch DSM 7.4 packages'
+        required: false
+        default: false
+        type: boolean
       add_noarch_dsm73_builds:
         description: 'Include noarch DSM 7.3 packages'
         required: false
@@ -87,6 +97,7 @@ on:
     paths:
       - 'spk/**'
       - 'cross/**'
+      - 'driver/**'
       - 'python/**'
       - 'native/**'
   push:
@@ -95,13 +106,107 @@ on:
     paths:
       - 'spk/**'
       - 'cross/**'
+      - 'driver/**'
       - 'python/**'
       - 'native/**'
 
+env:
+  # Per-arch build-time budget (seconds): 20700 = 5h45m, below GitHub's 6h job
+  # kill. build.sh hard-stops the in-progress build at this ceiling so completed
+  # .spk/diagnostics still upload and the remaining packages are reported.
+  BUILD_BUDGET_SECONDS: "20700"
+
+# Cancel a previous, now-superseded run while a pull request is still a Draft,
+# and on a push to a fork branch, so iterative pushes during development don't
+# pile up. Every other run (non-draft PR, upstream push, manual workflow_dispatch)
+# gets a unique per-run group: a shared concurrency group always constrains — at
+# most one running plus one pending run, with older pending runs evicted — even
+# when cancel-in-progress is false, which would serialize non-draft PR builds,
+# silently drop queued master builds and forbid parallel manual builds.
+concurrency:
+  group: >-
+    ${{ ((github.event_name == 'pull_request' && github.event.pull_request.draft)
+         || (github.event_name == 'push' && github.repository != 'SynoCommunity/spksrc'
+             && github.ref_name != 'master'))
+        && format('build-{0}-{1}', github.workflow, github.ref)
+        || format('build-run-{0}', github.run_id) }}
+  cancel-in-progress: >-
+    ${{ (github.event_name == 'pull_request' && github.event.pull_request.draft == true)
+        || (github.event_name == 'push' && github.repository != 'SynoCommunity/spksrc'
+            && github.ref_name != 'master') }}
+
 jobs:
+  # Decide whether the build should run at all.
+  # The rule: a build needs a pull request, and CI follows it.
+  #  - workflow_dispatch always builds, wherever it is started.
+  #  - pull_request always builds, in whichever repository the PR lives -- and it
+  #    fires only there, so a PR inside a fork is tested on that fork and a PR
+  #    against upstream is tested upstream, never both. It is the authoritative
+  #    run, covering the whole branch (origin/master...HEAD).
+  #  - a push to master upstream builds: the merge that confirms the result.
+  #  - every other push is skipped. A branch push carries only the latest commit
+  #    (git diff-tree) and no PR context, so with no PR there is nothing to
+  #    confirm, and with one the PR's own run already covers the whole branch.
+  #    A fork's master sync is skipped the same way: upstream validated it.
+  gate:
+    name: Gate
+    runs-on: ubuntu-latest
+    # Reads whether a pushed fork branch has an open pull request
+    permissions:
+      pull-requests: read
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A manual run, and a pull request wherever it lives, always build. The
+          # pull_request event fires only in the repository holding the PR, so a
+          # fork's own PR is tested on the fork and nowhere else.
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || \
+             [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "${{ github.event_name }} -> build."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # push event from here on. Only the upstream master push builds -- the
+          # merge that confirms the result.
+          if [ "${{ github.repository }}" = "SynoCommunity/spksrc" ] && \
+             [ "${{ github.ref_name }}" = "master" ]; then
+            echo "Push to master upstream -> build."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A branch of a fork builds there until it has a pull request, in the fork
+          # or upstream, whose run then covers it. A fork's master is only synced.
+          if [ "${{ github.repository }}" != "SynoCommunity/spksrc" ] && \
+             [ "${{ github.ref_name }}" != "master" ]; then
+            head="${{ github.repository_owner }}:${{ github.ref_name }}"
+            if ! fork_prs=$(gh api "repos/${{ github.repository }}/pulls?state=open&head=${head}" --jq length) || \
+               ! upstream_prs=$(gh api "repos/SynoCommunity/spksrc/pulls?state=open&head=${head}" --jq length); then
+              echo "Push to ${head} -> skip; its pull requests could not be read, use workflow_dispatch."
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [ "${fork_prs}" = "0" ] && [ "${upstream_prs}" = "0" ]; then
+              echo "Push to ${head}, no pull request yet -> build on the fork."
+              echo "should_build=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Push to ${head} -> skip; its pull request runs where it lives."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Any other push: an upstream branch, or a fork's master sync.
+          echo "Push to ${{ github.repository }} ${{ github.ref_name }} -> skip; a build needs a PR, or workflow_dispatch."
+          echo "should_build=false" >> "$GITHUB_OUTPUT"
+
   prepare:
     name: Prepare for Build
     runs-on: ubuntu-latest
+    needs: gate
+    if: needs.gate.outputs.should_build == 'true'
     outputs:
       arch_packages: ${{ steps.dependencies.outputs.arch_packages }}
       noarch_packages: ${{ steps.dependencies.outputs.noarch_packages }}
@@ -109,49 +214,96 @@ jobs:
       noarch_min_dsm72_packages: ${{ steps.dependencies.outputs.noarch_min_dsm72_packages }}
       arch_min_dsm73_packages: ${{ steps.dependencies.outputs.arch_min_dsm73_packages }}
       noarch_min_dsm73_packages: ${{ steps.dependencies.outputs.noarch_min_dsm73_packages }}
+      arch_min_dsm74_packages: ${{ steps.dependencies.outputs.arch_min_dsm74_packages }}
+      noarch_min_dsm74_packages: ${{ steps.dependencies.outputs.noarch_min_dsm74_packages }}
       has_arch_packages: ${{ steps.dependencies.outputs.has_arch_packages }}
       has_noarch_packages: ${{ steps.dependencies.outputs.has_noarch_packages }}
       has_arch_min_dsm72_packages: ${{ steps.dependencies.outputs.has_arch_min_dsm72_packages }}
       has_noarch_min_dsm72_packages: ${{ steps.dependencies.outputs.has_noarch_min_dsm72_packages }}
       has_arch_min_dsm73_packages: ${{ steps.dependencies.outputs.has_arch_min_dsm73_packages }}
       has_noarch_min_dsm73_packages: ${{ steps.dependencies.outputs.has_noarch_min_dsm73_packages }}
+      has_arch_min_dsm74_packages: ${{ steps.dependencies.outputs.has_arch_min_dsm74_packages }}
+      has_noarch_min_dsm74_packages: ${{ steps.dependencies.outputs.has_noarch_min_dsm74_packages }}
+      videodriver: ${{ steps.dependencies.outputs.videodriver }}
       distrib_hash: ${{ steps.distrib-hash.outputs.hash }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Get changed spk_packages and dependency_folders for pull request
-        if: github.event_name == 'pull_request'
-        id: getchanges_pr
+      - name: Get changed spk_packages and dependency_folders
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        id: getchanges
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          DELETED: ${{ github.event.deleted }}
         run: |
-          git diff --no-commit-id --name-only -r origin/master...${{github.event.pull_request.head.sha}} | grep -oP "^spk/\K[^\/]*" | sort -u | xargs
-          echo "spk_packages=$(git diff --no-commit-id --name-only -r origin/master...${{github.event.pull_request.head.sha}} | grep -oP "^spk/\K[^\/]*" | sort -u | xargs)" >> $GITHUB_OUTPUT
-          git diff --no-commit-id --name-only -r origin/master...${{github.event.pull_request.head.sha}} | grep -oP "(cross|python|native)/[^\/]*" | sort -u | xargs
-          echo "dependency_folders=$(git diff --no-commit-id --name-only -r origin/master...${{github.event.pull_request.head.sha}} | grep -oP "(cross|python|native)/[^\/]*" | sort -u | xargs)" >> $GITHUB_OUTPUT
+          BASE_REF="origin/${DEFAULT_BRANCH}"
+          if [ "${DELETED}" = "true" ]; then
+            DETECTION_MODE="deleted-branch"
+            CHANGED_FILES=""
+          elif [ "${EVENT_NAME}" = "pull_request" ]; then
+            DETECTION_MODE="pr-vs-default-branch"
+            CHANGED_FILES=$(git diff --no-commit-id --name-only -r "${BASE_REF}...${PR_HEAD_SHA}")
+          elif [ -n "${BEFORE_SHA}" ] && \
+               [ "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ] && \
+               git merge-base --is-ancestor "${BEFORE_SHA}" "${PUSH_SHA}" 2>/dev/null; then
+            # Fast-forward push (default-branch merges included): exactly the pushed
+            # range, so multi-commit and merge pushes are not reduced to the final commit.
+            DETECTION_MODE="fast-forward"
+            CHANGED_FILES=$(git diff --name-only "${BEFORE_SHA}" "${PUSH_SHA}")
+          elif [ "${REF_NAME}" != "${DEFAULT_BRANCH}" ] && \
+               git rev-parse --quiet --verify "${BASE_REF}" >/dev/null; then
+            # New branch, or history rewritten by a force-push (rebase): everything the
+            # branch changes against the default branch, as for a pull request.
+            # before..after would also carry what the default branch gained between the
+            # two bases.
+            DETECTION_MODE="branch-vs-default-branch"
+            CHANGED_FILES=$(git diff --name-only "${BASE_REF}...${PUSH_SHA}")
+          elif [ "${REF_NAME}" = "${DEFAULT_BRANCH}" ] && \
+               [ -n "${BEFORE_SHA}" ] && \
+               [ "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ] && \
+               git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            # Rewritten default branch (force-push): compare the old and new trees so
+            # earlier commits in the rewritten history are not missed.
+            DETECTION_MODE="default-branch-rewrite"
+            CHANGED_FILES=$(git diff --name-only "${BEFORE_SHA}" "${PUSH_SHA}")
+          else
+            # No usable base to compare against: inspect the final commit.
+            DETECTION_MODE="final-commit-fallback"
+            echo "::warning::Using final-commit fallback; earlier commits in this push may not be inspected."
+            CHANGED_FILES=$(git diff-tree --no-commit-id --name-only -r "${PUSH_SHA}")
+          fi
 
-      - name: Get changed spk_packages and dependency_folders of last commit for push
-        if: github.event_name == 'push'
-        id: getchanges_push
-        run: |
-          git diff-tree --no-commit-id --name-only -r ${{ github.sha }} | grep -oP "^spk/\K[^\/]*" | sort -u | xargs
-          echo "spk_packages=$(git diff-tree --no-commit-id --name-only -r ${{ github.sha }} | grep -oP "^spk/\K[^\/]*" | sort -u | xargs)" >> $GITHUB_OUTPUT
-          git diff-tree --no-commit-id --name-only -r ${{ github.sha }} | grep -oP "(cross|python|native)/[^\/]*" | sort -u | xargs
-          echo "dependency_folders=$(git diff-tree --no-commit-id --name-only -r ${{ github.sha }} | grep -oP "(cross|python|native)/[^\/]*" | sort -u | xargs)" >> $GITHUB_OUTPUT
+          echo "detection: ${DETECTION_MODE}"
+          echo "detection=${DETECTION_MODE}" >> "${GITHUB_OUTPUT}"
+          SPK_PACKAGES=$(printf '%s\n' "${CHANGED_FILES}" | grep -oP '^spk/\K[^/]*' | sort -u | xargs || true)
+          echo "spk_packages: ${SPK_PACKAGES}"
+          echo "spk_packages=${SPK_PACKAGES}" >> "${GITHUB_OUTPUT}"
+
+          DEPENDENCY_FOLDERS=$(printf '%s\n' "${CHANGED_FILES}" | grep -oP '^(cross|driver|python|native)/[^/]*' | sort -u | xargs || true)
+          echo "dependency_folders: ${DEPENDENCY_FOLDERS}"
+          echo "dependency_folders=${DEPENDENCY_FOLDERS}" >> "${GITHUB_OUTPUT}"
 
       - name: Evaluate dependencies
         id: dependencies
         run: ./.github/actions/prepare.sh
         env:
-          GH_SPK_PACKAGES: ${{ steps.getchanges_push.outputs.spk_packages }} ${{ steps.getchanges_pr.outputs.spk_packages }}
-          GH_DEPENDENCY_FOLDERS: ${{ steps.getchanges_push.outputs.dependency_folders }} ${{ steps.getchanges_pr.outputs.dependency_folders }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GH_SPK_PACKAGES: ${{ steps.getchanges.outputs.spk_packages }}
+          GH_DEPENDENCY_FOLDERS: ${{ steps.getchanges.outputs.dependency_folders }}
           USER_SPK_TO_BUILD: ${{ github.event.inputs.package }}
 
       - name: Restore distrib cache
         id: cache-restore
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@v6
         with:
           path: distrib
           # Use a placeholder key that will never match for the exact key,
@@ -201,7 +353,7 @@ jobs:
 
       - name: Save distrib cache
         if: steps.cache-check.outputs.save_cache == 'true'
-        uses: actions/cache/save@v5
+        uses: actions/cache/save@v6
         with:
           path: distrib
           key: distrib-${{ steps.distrib-hash.outputs.hash }}
@@ -217,6 +369,7 @@ jobs:
       - id: defaults
         run: |
           # Retrieve inputs and package availability
+          add_dsm74_builds=${{ github.event.inputs.add_dsm74_builds || 'false' }}
           add_dsm73_builds=${{ github.event.inputs.add_dsm73_builds || 'false' }}
           add_dsm72_builds=${{ github.event.inputs.add_dsm72_builds || 'false' }}
           add_dsm71_builds=${{ github.event.inputs.add_dsm71_builds || 'false' }}
@@ -229,15 +382,21 @@ jobs:
           add_noarch_builds=${{ github.event.inputs.add_noarch_builds || 'false' }}
           add_noarch_dsm72_builds=${{ github.event.inputs.add_noarch_dsm72_builds || 'false' }}
           add_noarch_dsm73_builds=${{ github.event.inputs.add_noarch_dsm73_builds || 'false' }}
+          add_noarch_dsm74_builds=${{ github.event.inputs.add_noarch_dsm74_builds || 'false' }}
           has_arch_packages=${{ needs.prepare.outputs.has_arch_packages || 'false' }}
           has_arch_min_dsm72_packages=${{ needs.prepare.outputs.has_arch_min_dsm72_packages || 'false' }}
           has_arch_min_dsm73_packages=${{ needs.prepare.outputs.has_arch_min_dsm73_packages || 'false' }}
+          has_arch_min_dsm74_packages=${{ needs.prepare.outputs.has_arch_min_dsm74_packages || 'false' }}
           has_noarch_packages=${{ needs.prepare.outputs.has_noarch_packages || 'false' }}
           has_noarch_min_dsm72_packages=${{ needs.prepare.outputs.has_noarch_min_dsm72_packages || 'false' }}
           has_noarch_min_dsm73_packages=${{ needs.prepare.outputs.has_noarch_min_dsm73_packages || 'false' }}
+          has_noarch_min_dsm74_packages=${{ needs.prepare.outputs.has_noarch_min_dsm74_packages || 'false' }}
 
           # Dynamic logic for automatic builds
           if [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
+            # Enable DSM 7.4 builds if arch packages require minimum DSM 7.4
+            add_dsm74_builds=$([ "$has_arch_min_dsm74_packages" == "true" ] && echo "true" || echo "false")
+
             # Enable DSM 7.3 builds if arch packages require minimum DSM 7.3
             add_dsm73_builds=$([ "$has_arch_min_dsm73_packages" == "true" ] && echo "true" || echo "false")
 
@@ -252,6 +411,9 @@ jobs:
 
             # Enable noarch builds if noarch packages exist
             add_noarch_builds=$([ "$has_noarch_packages" == "true" ] && echo "true" || echo "false")
+
+            # Enable noarch DSM 7.4 builds if noarch packages require minimum DSM 7.4
+            add_noarch_dsm74_builds=$([ "$has_noarch_min_dsm74_packages" == "true" ] && echo "true" || echo "false")
 
             # Enable noarch DSM 7.3 builds if noarch packages require minimum DSM 7.3
             add_noarch_dsm73_builds=$([ "$has_noarch_min_dsm73_packages" == "true" ] && echo "true" || echo "false")
@@ -281,9 +443,21 @@ jobs:
             add_to_matrix "noarch-7.2"
           fi
 
+          # Add noarch DSM 7.4 builds
+          if [ "$add_noarch_dsm74_builds" == "true" ]; then
+            add_to_matrix "noarch-7.4"
+          fi
+
           # Add noarch DSM 7.3 builds
           if [ "$add_noarch_dsm73_builds" == "true" ]; then
             add_to_matrix "noarch-7.3"
+          fi
+
+          # Add DSM 7.4 builds
+          if [ "$add_dsm74_builds" == "true" ]; then
+            add_to_matrix "x64-7.4"
+            add_to_matrix "aarch64-7.4"
+            add_to_matrix "armv7-7.4"
           fi
 
           # Add DSM 7.3 builds
@@ -368,98 +542,48 @@ jobs:
     name: Build
     needs: [prepare, set-defaults]
     runs-on: ubuntu-latest
-    if: ${{ needs.set-defaults.outputs.has_entries == 'true' }}
+    if: needs.set-defaults.outputs.has_entries == 'true'
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.set-defaults.outputs.matrix) }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       # Free up disk space on GitHub runner before build starts
       - name: Free Disk Space (Ubuntu)
         run: |
-          # Capture initial disk space before cleanup
-          {
-            echo "=========================================="
-            echo "DISK SPACE BEFORE CLEANUP"
-            echo "=========================================="
-            df -h
-            echo ""
-            echo "=== Largest directories in workspace ==="
-            du -h -d 2 /home/runner/work 2>/dev/null | sort -hr | head -20 || true
-          } > disk_usage_start.txt
-          
-          # Also display to console
-          cat disk_usage_start.txt
+          echo "=========================================="
+          echo "DISK SPACE BEFORE CLEANUP"
+          echo "=========================================="
+          df -h
           
           echo ""
-          echo "=== Removing unnecessary packages and files ==="
-          
-          # Remove Android SDK/NDK (takes ~10-15GB)
+          echo "=== Removing unnecessary files ==="
+
           sudo rm -rf /usr/local/lib/android || true
-          
-          # Remove .NET runtime (takes ~2GB)
           sudo rm -rf /usr/share/dotnet || true
-          
-          # Remove Haskell (takes ~5GB)
           sudo rm -rf /opt/ghc || true
-          sudo rm -rf /usr/local/.ghcup || true
-          
-          # Remove large tool caches
-          sudo rm -rf "$AGENT_TOOLSDIRECTORY" || true
-          
-          # Remove Docker images we don't need (keep space for our build image)
-          docker rmi $(docker image ls -aq) 2>/dev/null || true
-          
-          # Remove swap file if exists (can free 4GB+)
-          sudo swapoff -a || true
-          sudo rm -f /swapfile /mnt/swapfile || true
-          
-          # Clean apt cache
-          sudo apt-get clean || true
-          
-          # Remove large packages we don't need
-          sudo apt-get remove -y '^aspnetcore-.*' '^dotnet-.*' '^llvm-.*' 'php.*' '^mongodb-.*' '^mysql-.*' 'azure-cli' 'google-cloud-sdk' 'google-chrome-stable' 'firefox' 'powershell' 'mono-devel' 'temurin-.*' || true
-          sudo apt-get autoremove -y || true
-          sudo apt-get clean || true
-          
-          # Capture disk space after cleanup
-          {
-            echo ""
-            echo "=========================================="
-            echo "DISK SPACE AFTER CLEANUP"
-            echo "=========================================="
-            df -h
-            echo ""
-            echo "=== Space freed calculation ==="
-            df -h / | tail -1 | awk '{print "Available space: " $4}'
-          } >> disk_usage_start.txt
-          
-          # Display cleanup results to console
+
           echo ""
-          echo "=== Disk space after cleanup ==="
+          echo "=========================================="
+          echo "DISK SPACE AFTER CLEANUP"
+          echo "=========================================="
           df -h
           echo ""
-          echo "=== Space freed calculation ==="
-          df -h / | tail -1 | awk '{print "Available space: " $4}'
 
       - name: Cache toolchains
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         # Do not cache qoriq toolchain. It must be built every time to install custom rust toolchain
         if: ${{ contains(matrix.arch,'qoriq') == false }}
         with:
-          path: toolchain/*/work
-          key: toolchain-${{ matrix.arch }}-v3-${{ hashFiles(format('toolchain/syno-{0}/digests',matrix.arch)) }}
-
-      # Check disk space after toolchain cache restore
-      - name: Disk Space After Cache Restore
-        run: |
-          echo "=== Disk Space after Cache ==="
-          df -h
+          path: |
+            toolchain/*/work
+            overlay/*/work
+          key: toolchain-${{ matrix.arch }}-v4-${{ hashFiles(format('toolchain/syno-{0}/digests',matrix.arch), format('overlay/syno-{0}_*/digests',matrix.arch)) }}
 
       - name: Restore distrib cache
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@v6
         with:
           path: distrib
           # Use a placeholder key that will never match for the exact key,
@@ -479,6 +603,10 @@ jobs:
         # We don't want to stop the build on errors.
         # Errors are reported in "Build Status"
         continue-on-error: true
+        # Hard backstop below the 6h job kill in case build.sh's own budget can't
+        # stop in time (e.g. a single package hangs); the always() steps below
+        # still run and upload whatever completed.
+        timeout-minutes: 350
         uses: docker://ghcr.io/synocommunity/spksrc:latest
         with:
           entrypoint: ./.github/actions/build.sh
@@ -489,108 +617,22 @@ jobs:
           NOARCH_MIN_DSM72_PACKAGES: ${{ needs.prepare.outputs.noarch_min_dsm72_packages }}
           ARCH_MIN_DSM73_PACKAGES: ${{ needs.prepare.outputs.arch_min_dsm73_packages }}
           NOARCH_MIN_DSM73_PACKAGES: ${{ needs.prepare.outputs.noarch_min_dsm73_packages }}
+          ARCH_MIN_DSM74_PACKAGES: ${{ needs.prepare.outputs.arch_min_dsm74_packages }}
+          NOARCH_MIN_DSM74_PACKAGES: ${{ needs.prepare.outputs.noarch_min_dsm74_packages }}
+          VIDEODRV: ${{ needs.prepare.outputs.videodriver }}
           PUBLISH: ${{ github.event.inputs.publish }}
           API_KEY: ${{ secrets.PUBLISH_API_KEY }}
           PACKAGE_TO_PUBLISH: ${{ github.event.inputs.package }}
-          # https://github.com/SynoCommunity/spksrc/wiki/Compile-and-build-rules
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # https://docs.synocommunity.com/developer-guide/packaging/build-rules/
           GH_ARCH: ${{ matrix.arch }}
           BUILD_ERROR_FILE: /github/workspace/build_errors.txt
           BUILD_ERROR_LOGFILE: /github/workspace/build_log_errors.txt
           BUILD_UNSUPPORTED_FILE: /github/workspace/build_unsupported.txt
           BUILD_SUCCESS_FILE: /github/workspace/build_success.txt
-
-      # Check disk space after build completes (success or failure)
-      - name: Disk Space After Build
-        if: always()
-        run: |
-          echo "=== Disk Space after Build ==="
-          df -h
-          echo ""
-          echo "=== Largest directories after build ==="
-          du -h -d 2 /home/runner/work 2>/dev/null | sort -hr | head -20 || true
-          echo ""
-          
-          # Create detailed disk usage report
-          {
-            echo "=========================================="
-            echo "WORKSPACE DIRECTORIES"
-            echo "=========================================="
-            du -sh /home/runner/work/* 2>/dev/null || true
-            
-            echo ""
-            echo "=========================================="
-            echo "BUILD PACKAGES (with logs)"
-            echo "=========================================="
-            if [ -n "${{ needs.prepare.outputs.arch_packages }}" ] || [ -n "${{ needs.prepare.outputs.noarch_packages }}" ]; then
-              for pkg in ${{ needs.prepare.outputs.arch_packages }} ${{ needs.prepare.outputs.noarch_packages }}; do
-                if [ -d "spk/$pkg" ]; then
-                  echo "Package: $pkg"
-                  
-                  # Show total package directory size
-                  du -sh "spk/$pkg" 2>/dev/null || true
-                  
-                  # Show work directories if they exist
-                  work_dirs=$(find "spk/$pkg" -maxdepth 2 -type d -name "work-*" 2>/dev/null)
-                  if [ -n "$work_dirs" ]; then
-                    echo "$work_dirs" | while read work_dir; do
-                      du -sh "$work_dir" 2>/dev/null | sed 's/^/  /' || true
-                    done
-                  else
-                    echo "  n/a	spk/$pkg/work-${{ matrix.arch }}"
-                  fi
-                  
-                  # Show SPK file size if it exists
-                  if ls packages/${pkg}*.spk 2>/dev/null; then
-                    ls -lh packages/${pkg}*.spk 2>/dev/null | awk '{print "  " $5 "\tpackages/" $9}' || echo "  n/a	packages/${pkg}*.spk"
-                  else
-                    echo "  n/a	packages/${pkg}*.spk"
-                  fi
-                  
-                  echo ""
-                fi
-              done
-            else
-              echo "No package list available - scanning for build directories..."
-              find spk/ -type f -name "*.log" -o -name "work-*" 2>/dev/null | \
-                xargs -I {} dirname {} | sort -u | \
-                while read dir; do
-                  du -sh "$dir" 2>/dev/null || true
-                done
-            fi
-            
-            echo ""
-            echo "=========================================="
-            echo "OVERALL DISK STATUS"
-            echo "=========================================="
-            df -h
-            
-          } > disk_usage_end.txt
-          
-          # Also display to console
-          cat disk_usage_end.txt
-          
-          # Check if running low on disk space
-          DISK_USAGE=$(df / | tail -1 | awk '{print $5}' | sed 's/%//')
-          if [ "$DISK_USAGE" -gt 90 ]; then
-            echo "::warning::Disk usage is at ${DISK_USAGE}% - build may have failed due to low disk space"
-          fi
-          
-          # Emergency cleanup if disk is critically full (above 95%)
-          if [ "$DISK_USAGE" -gt 95 ]; then
-            echo "::error::CRITICAL: Disk usage is at ${DISK_USAGE}% - performing emergency cleanup"
-            echo "disk_critical=true" >> $GITHUB_ENV
-            
-            # Clean up Docker to free space for diagnostics upload
-            echo "Cleaning Docker system..."
-            docker system prune -af --volumes 2>/dev/null || true
-            
-            # Remove large work directories except logs
-            echo "Cleaning large build artifacts..."
-            find . -type d -name "work-*" -exec sh -c 'find "$1" -type f ! -name "*.log" -delete' _ {} \; 2>/dev/null || true
-            
-            echo "Space after emergency cleanup:"
-            df -h
-          fi
+          BUILD_BUDGET_SECONDS: ${{ env.BUILD_BUDGET_SECONDS }}
+          BUILD_REMAINING_FILE: /github/workspace/build_remaining.txt
+          BUILD_TIMEOUT_FILE: /github/workspace/build_timeout.txt
 
       # Capture Docker logs when build fails
       - name: Capture Docker Logs on Failure
@@ -638,7 +680,7 @@ jobs:
           # Patterns to collect files specific at spk creation time
           SPK_PATTERNS=(
             ".copy_done"
-            ".depend_done"
+            ".dependency_done"
             ".icon_done"
             ".strip_done"
             ".stage0-tcvars_done"
@@ -755,13 +797,6 @@ jobs:
             -exec cat {} \; 2>/dev/null \
             || echo "No status-build.log found"
 
-          # Disk critical marker
-          if [ "${{ env.disk_critical }}" == "true" ]; then
-            echo "Build failed due to critical disk space (>95% full)" \
-              > collected_logs/DISK_SPACE_CRITICAL.txt
-            df -h >> collected_logs/DISK_SPACE_CRITICAL.txt
-          fi
-
       - name: Build Status
         id: build_status
         # We need this status since we don't want to stop the build on errors.
@@ -774,6 +809,8 @@ jobs:
           BUILD_ERROR_LOGFILE: /github/workspace/build_log_errors.txt
           BUILD_UNSUPPORTED_FILE: /github/workspace/build_unsupported.txt
           BUILD_SUCCESS_FILE: /github/workspace/build_success.txt
+          BUILD_REMAINING_FILE: /github/workspace/build_remaining.txt
+          BUILD_TIMEOUT_FILE: /github/workspace/build_timeout.txt
 
       # Assemble flat diagnostics and the full collected_logs tree
       # into artifacts/diagnostics/ for upload.
@@ -785,9 +822,10 @@ jobs:
           mkdir -p artifacts/diagnostics/collected_logs
 
           # Copy flat diagnostic files
-          for file in disk_usage_start.txt disk_usage_end.txt docker_logs.txt \
+          for file in docker_logs.txt \
                       build_errors.txt build_log_errors.txt \
-                      build_unsupported.txt build_success.txt; do
+                      build_unsupported.txt build_success.txt \
+                      build_remaining.txt build_timeout.txt; do
             [ -f "$file" ] && cp -p "$file" "artifacts/diagnostics/$file"
           done
 
@@ -830,12 +868,12 @@ jobs:
 
   consolidate-diagnostics:
     name: Consolidate Diagnostics
-    needs: build
+    needs: [gate, build]
     runs-on: ubuntu-latest
-    if: always()
+    if: always() && needs.gate.outputs.should_build == 'true'
     steps:
       - name: Download all diagnostic artifacts
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           pattern: diagnostics-*
           path: all-diagnostics

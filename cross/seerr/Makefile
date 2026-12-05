@@ -1,12 +1,15 @@
 PKG_NAME = seerr
-PKG_VERS = 3.3.0
+PKG_VERS = 3.5.2
 PKG_EXT  = tar.gz
 PKG_DIST_NAME = v$(PKG_VERS).$(PKG_EXT)
 PKG_DIST_SITE = https://github.com/seerr-team/seerr/archive/refs/tags
 PKG_DIST_FILE = seerr-$(PKG_VERS).$(PKG_EXT)
 PKG_DIR = seerr-$(PKG_VERS)
 
-BUILD_DEPENDS = native/nodejs_22
+BUILD_DEPENDS = native/nodejs-22
+
+# Node.js optional dependencies are only installed for x64 and arm64
+REQUIRE_64BIT = 1
 
 HOMEPAGE = https://github.com/seerr-team/seerr
 COMMENT  = Media request management with Jellyfin, Plex, and Emby integration.
@@ -17,14 +20,11 @@ INSTALL_TARGET = seerr_install
 # ------------------------------------------------------------
 # Build environment
 # ------------------------------------------------------------
-ENV += PATH=$(WORK_DIR)/../../../native/nodejs_22/work-native/node/bin:$(PATH)
+ENV += PATH=$(WORK_DIR)/../../../native/nodejs-22/work-native/node/bin:$$PATH
 ENV += COREPACK_ENABLE_AUTO_PIN=0
 ENV += COREPACK_ENABLE_DOWNLOAD_PROMPT=0
-ENV += HUSKY=0
-ENV += HUSKY_SKIP_INSTALL=1
-ENV += SKIP_GIT_INSTALL_HOOKS=1
 
-include ../../mk/spksrc.install-resources.mk
+include ../../mk/spksrc.cross-install.mk
 
 # Map spksrc ARCH to Node.js arch for native module downloads
 ifeq ($(findstring $(ARCH),$(ARMv8_ARCHS)),$(ARCH))
@@ -59,31 +59,26 @@ seerr_install:
 		fs.writeFileSync(p,JSON.stringify(j,null,2));"
 
 	# ------------------------------------------------------------
-	# 2. Install deps + build (pnpm-only phase)
+	# 2. Install deps + build
 	# ------------------------------------------------------------
-	$(RUN) pnpm install --frozen-lockfile
+	$(RUN) pnpm install --frozen-lockfile --ignore-scripts
 	$(RUN) COMMIT_TAG=$(PKG_VERS) pnpm build
 
 	# ------------------------------------------------------------
 	# 3. Native binaries for target architecture ($(NODE_ARCH))
 	# ------------------------------------------------------------
-	# sqlite3 - download prebuilt napi binary
-	$(RUN) sh -c 'cd node_modules/sqlite3 && npx prebuild-install -r napi --platform linux --arch $(NODE_ARCH)'
+	# sqlite3 - build from source; its prebuilt requires GLIBC 2.38 (DSM 7.2 has 2.36)
+	$(RUN) sh -c 'cd node_modules/sqlite3 && \
+		$(WORK_DIR)/$(PKG_DIR)/node_modules/.bin/node-gyp rebuild \
+			--arch=$(NODE_ARCH) \
+			--nodedir=$(WORK_DIR)/../../../native/nodejs-22/work-native/node'
+	$(RUN) $(call tc,strip) --strip-unneeded node_modules/sqlite3/build/Release/node_sqlite3.node
 
-	# bcrypt v6.0.0 bundles prebuilts in prebuilds/ dir
-	# Keep only the target architecture prebuild
-	$(RUN) rm -rf \
-		node_modules/bcrypt/prebuilds/darwin-arm64 \
-		node_modules/bcrypt/prebuilds/darwin-x64 \
-		node_modules/bcrypt/prebuilds/linux-arm \
-		node_modules/bcrypt/prebuilds/win32-arm64 \
-		node_modules/bcrypt/prebuilds/win32-x64 \
-		node_modules/bcrypt/lib
-	$(RUN) bash -c 'if [ "$(NODE_ARCH)" = "x64" ]; then \
-		rm -rf node_modules/bcrypt/prebuilds/linux-arm64; \
-	else \
-		rm -rf node_modules/bcrypt/prebuilds/linux-x64; \
-	fi'
+	# bcrypt bundles prebuilts in prebuilds/ dir
+	# Keep only the target architecture's glibc prebuild
+	$(RUN) find node_modules/bcrypt/prebuilds -mindepth 1 -maxdepth 1 ! -name "linux-$(NODE_ARCH)" -exec rm -rf {} +
+	$(RUN) find node_modules/bcrypt/prebuilds/linux-$(NODE_ARCH) -name '*.musl.node' -delete
+	$(RUN) rm -rf node_modules/bcrypt/lib
 
 	# ------------------------------------------------------------
 	# 4. Remove pnpm-only metadata
@@ -134,7 +129,7 @@ seerr_install:
 		node_modules/.pnpm/@swc+core-linux-x64-musl@*/ \
 		node_modules/.pnpm/@img+sharp-libvips-linuxmusl-x64@*/ \
 		node_modules/.pnpm/@img+sharp-linuxmusl-x64@*/ \
-		node_modules/.pnpm/@unicode+unicode-17.0.0@*/
+		node_modules/.pnpm/@unicode+unicode-*@*/
 
 	# Remove build-only @babel packages from .pnpm store
 	# (keep only runtime packages needed by email-templates chain)
@@ -152,27 +147,34 @@ seerr_install:
 			}\
 		}"
 
-	# For cross-arch builds:
-	# 1. Remove native binaries for the wrong architecture
-	# 2. Install native binaries for the target architecture
+	# Remove binaries for the wrong architecture.
+	# Both variants are already in the .pnpm store (dual-arch install above)
+	# and dependents link their own copy, so no install step is needed here.
+	# NOTE: do not invoke pnpm past this point - without the packageManager pin
+	# and supportedArchitectures it re-resolves with host defaults and restores
+	# everything pruned above.
 	$(RUN) bash -c 'if [ "$(NODE_ARCH)" = "arm64" ]; then \
 		rm -rf node_modules/.pnpm/@next+swc-linux-x64*/ \
 			node_modules/.pnpm/@swc+core-linux-x64*/ \
 			node_modules/.pnpm/@img+sharp-linux-x64*/ \
 			node_modules/.pnpm/@img+sharp-libvips-linux-x64*/ \
 			node_modules/.pnpm/@unrs+resolver-binding-linux-x64*/; \
-		sed -i "s/engine-strict=true/engine-strict=false/" .npmrc; \
-		pnpm add @next/swc-linux-arm64-gnu@16.2.6 2>/dev/null; \
-		pnpm add @img/sharp-libvips-linux-arm64@1.2.4 2>/dev/null; \
-		pnpm add @img/sharp-linux-arm64@0.34.5 2>/dev/null; \
-		pnpm add @swc/core-linux-arm64-gnu@1.6.5 2>/dev/null; \
-		sed -i "s/engine-strict=false/engine-strict=true/" .npmrc; \
+		for p in "@next+swc-linux-arm64-gnu@" "@swc+core-linux-arm64-gnu@" \
+			"@img+sharp-linux-arm64@" "@img+sharp-libvips-linux-arm64@"; do \
+			ls -d node_modules/.pnpm/$${p}* >/dev/null || \
+				{ echo "missing $${p}* in .pnpm store - dual-arch install incomplete" >&2; exit 1; }; \
+		done; \
 	elif [ "$(NODE_ARCH)" = "x64" ]; then \
 		rm -rf node_modules/.pnpm/@next+swc-linux-arm64*/ \
 			node_modules/.pnpm/@swc+core-linux-arm64*/ \
 			node_modules/.pnpm/@img+sharp-linux-arm64*/ \
 			node_modules/.pnpm/@img+sharp-libvips-linux-arm64*/ \
 			node_modules/.pnpm/@unrs+resolver-binding-linux-arm64*/; \
+		for p in "@next+swc-linux-x64-gnu@" "@swc+core-linux-x64-gnu@" \
+			"@img+sharp-linux-x64@" "@img+sharp-libvips-linux-x64@"; do \
+			ls -d node_modules/.pnpm/$${p}* >/dev/null || \
+				{ echo "missing $${p}* in .pnpm store - dual-arch install incomplete" >&2; exit 1; }; \
+		done; \
 	fi'
 
 	# Remove dangling top-level symlinks (dev packages whose .pnpm entries were pruned)
@@ -233,7 +235,7 @@ seerr_install:
 		-name 'example' -o -name 'examples' \) -exec rm -rf {} + 2>/dev/null || true
 
 	# ------------------------------------------------------------
-	# 8. Version tag
+	# 7. Version tag
 	# ------------------------------------------------------------
 	$(RUN) node -e "\
 		require('fs').writeFileSync(\
@@ -242,7 +244,7 @@ seerr_install:
 		)"
 
 	# ------------------------------------------------------------
-	# 9. Install into staging (Seerr runtime layout)
+	# 8. Install into staging (Seerr runtime layout)
 	# ------------------------------------------------------------
 	install -m 755 -d $(STAGING_INSTALL_PREFIX)/share/seerr
 
@@ -257,7 +259,7 @@ seerr_install:
 	cp $(WORK_DIR)/$(PKG_DIR)/committag.json     $(STAGING_INSTALL_PREFIX)/share/seerr/
 
 	# ------------------------------------------------------------
-	# 10. Generate PLIST
+	# 9. Generate PLIST
 	# ------------------------------------------------------------
 	( cd $(STAGING_INSTALL_PREFIX) && \
 		find share/seerr -type f -o -type l | sort ) \

@@ -23,10 +23,13 @@
 #  _all
 #
 # which executes:
-#  status      : echo status to logging facility
-#  rustc       : install rust toolchain components
-#  depend      : resolve and build toolchain dependencies (if any)
-#  tcvars      : generate tc_vars*.mk files for spksrc.cross-env.mk
+#  status           : echo status to logging facility
+#  rustup-rustc     : rustup base install (host rustc/cargo)
+#  depend           : resolve and build toolchain dependencies -- including the overlay
+#                     consumers, which is how the binutils overlay is provisioned (it has
+#                     no build step of its own, only the warnings hung off tcvars)
+#  tcvars           : generate tc_vars*.mk files for spksrc.cross/env-default.mk, and warn
+#                     on a degraded overlay state (per-package, so not on _all directly)
 #
 # Variables:
 #  TC_NAME           : Toolchain name (optional, used with generic archs)
@@ -45,9 +48,21 @@
 #
 # Notes:
 #  - The toolchain target is idempotent: if the cookie exists, it is skipped.
-#  - Logging is centralized via LOG_WRAPPED and applied to the full build.
-#  - This makefile orchestrates modular logic implemented under
-#    mk/spksrc.toolchain/.
+#  - Logging is centralized via RUNLOG and applied to the full build.
+#  - This makefile orchestrates modular logic implemented under mk/spksrc.toolchain/,
+#    in include order:
+#
+#      mk/spksrc.toolchain/
+#      ├── tc-base.mk       : core toolchain identity and versioning variables
+#      ├── tc-flags.mk      : compiler, linker and language tool defaults
+#      ├── tc-url.mk        : download locations and filenames
+#      ├── tc-versions.mk   : Synology OS versions to toolchain metadata
+#      ├── tc-normalize.mk  : post-extraction normalization of the sysroot
+#      ├── overlay/
+#      │   ├── binutils.mk  : uses the binutils overlay (shim, -B), cleans every overlay
+#      │   └── rustc.mk     : uses the rust overlay (synology triple, rustup toolchain)
+#      ├── tc-rust.mk       : rustup base install and target support
+#      └── tc_vars.mk       : generates the tc_vars* files
 #
 ###############################################################################
 # Cross-compilation orchestration overview
@@ -113,13 +128,12 @@ endif
 #####
 
 # Common directories
-include ../../mk/spksrc.directories.mk
 
 ### Include common definitions
 include ../../mk/spksrc.common.mk
 
 ### Include common rules
-include ../../mk/spksrc.common-rules.mk
+include ../../mk/spksrc.rules.mk
 
 #####
 
@@ -153,31 +167,49 @@ endif
 
 #####
 
-include ../../mk/spksrc.depend.mk
+include ../../mk/spksrc.rules/dependency.mk
 
 include ../../mk/spksrc.toolchain/tc-base.mk
 include ../../mk/spksrc.toolchain/tc-flags.mk
 include ../../mk/spksrc.toolchain/tc-url.mk
 include ../../mk/spksrc.toolchain/tc-versions.mk
 
-include ../../mk/spksrc.status.mk
+include ../../mk/spksrc.rules/status.mk
 
 download:
-include ../../mk/spksrc.download.mk
+include ../../mk/spksrc.build/download.mk
 
 checksum: download
-include ../../mk/spksrc.checksum.mk
+include ../../mk/spksrc.build/checksum.mk
 
 extract: checksum
-include ../../mk/spksrc.extract.mk
+include ../../mk/spksrc.build/extract.mk
 
 normalize: extract
 include ../../mk/spksrc.toolchain/tc-normalize.mk
 
 patch: normalize
-include ../../mk/spksrc.patch.mk
+include ../../mk/spksrc.build/patch.mk
 
-rustc: patch
+rustup-rustc: patch
+# The rust version this toolchain runs: the overlay's own PKG_VERS when the overlay is ACTIVE
+# (single source of truth, never hardcoded per base toolchain); otherwise left to env-rust.mk's
+# 'stable'. Availability/request/active are resolved in spksrc.common/overlay.mk.
+ifeq ($(_OVERLAY_RUSTC_ON),1)
+TC_RUSTC := $(call read_makefile_var,$(firstword $(_OVERLAY_RUSTC_DIR))/Makefile,PKG_VERS)
+endif
+
+# Every overlay the arch ships, as a consumer-dir DEPENDS, whether a build uses it or not:
+# installed with the toolchain, cleaned with it (spksrc.toolchain/overlay/binutils.mk).
+ifneq ($(strip $(TC_OVERLAY_ALL)),)
+DEPENDS += $(addprefix overlay/,$(notdir $(TC_OVERLAY_ALL)))
+endif
+
+# OVERLAY_<component> family together, base layer first: overlay/binutils.mk sets the
+# shim path / -B flag that overlay/rustc.mk and tc_vars read, and overlay/rustc.mk
+# resolves TC_RUSTUP_TOOLCHAIN / RUST_TARGET that tc-rust.mk then consumes.
+include ../../mk/spksrc.toolchain/overlay/binutils.mk
+include ../../mk/spksrc.toolchain/overlay/rustc.mk
 include ../../mk/spksrc.toolchain/tc-rust.mk
 
 include ../../mk/spksrc.toolchain/tc_vars.mk
@@ -192,14 +224,22 @@ toolchain_msg:
 
 pre_toolchain_target: toolchain_msg
 
+# _all's prerequisites are a SEQUENCE, not a set: rustup must be installed before the
+# consumers rustup-link in depend, and tcvars reads what overlay-rustc resolved. Left-to-right
+# order only holds serially, so pin it. Scoped to this instance -- recursively invoked makes
+# (every cross/ and spk/ build) keep their parallelism, and depend already loops serially.
+.NOTPARALLEL:
+
 # Define _all as a real target that does the work
 .PHONY: _all
-_all: status rustc depend tcvars
+# No tcvars: the generated files belong to the build tree that asked for them, in its own
+# work dir, never to the toolchain shared by every tree (spksrc.common/stage0.mk).
+_all: status rustup-rustc depend
 
 # toolchain_target wraps _all with logging
 .PHONY: toolchain_target
 toolchain_target: $(PRE_TOOLCHAIN_TARGET)
-	$(call LOG_WRAPPED,_all)
+	$(call RUNLOG,_all)
 
 post_toolchain_target: $(TOOLCHAIN_TARGET)
 
@@ -215,6 +255,3 @@ $(TOOLCHAIN_COOKIE): $(POST_TOOLCHAIN_TARGET)
 else
 toolchain: ;
 endif
-
-### For make digests
-include ../../mk/spksrc.generate-digests.mk

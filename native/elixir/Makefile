@@ -1,5 +1,5 @@
 PKG_NAME = elixir
-PKG_VERS = 1.15.8
+PKG_VERS = 1.19.7
 PKG_EXT = tar.gz
 PKG_DIST_NAME = v$(PKG_VERS).$(PKG_EXT)
 PKG_DIST_FILE = $(PKG_NAME)-$(PKG_VERS).$(PKG_EXT)
@@ -19,7 +19,7 @@ DISABLE_PARALLEL_MAKE = 1
 ERLANG_BIN_DIR = $(realpath $(WORK_DIR)/../../../native/erlang/work-native/install/usr/local/bin)
 
 CONFIGURE_TARGET = nop
-INSTALL_MAKE_OPTIONS = install DESTDIR=$(INSTALL_DIR) PREFIX=$(INSTALL_PREFIX)
+INSTALL_ARGS = install DESTDIR=$(INSTALL_DIR) PREFIX=$(INSTALL_PREFIX)
 
 # REMARKS: 
 # build fails in native/elixir folder due to ERLANG_BIN_DIR, 

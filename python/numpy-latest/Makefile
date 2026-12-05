@@ -1,6 +1,6 @@
-PKG_NAME = numpy_$(PKG_VERS)
+PKG_NAME = numpy-$(PKG_VERS)
 PKG_REAL_NAME = numpy
-PKG_VERS = 2.4.3
+PKG_VERS = 2.4.6
 PKG_EXT = tar.gz
 PKG_DIST_NAME = $(PKG_REAL_NAME)-$(PKG_VERS).$(PKG_EXT)
 PKG_DIST_SITE = https://files.pythonhosted.org/packages/source/n/numpy
@@ -21,10 +21,9 @@ HOMEPAGE = https://numpy.org/
 COMMENT  = NumPy is the fundamental package for scientific computing with Python.
 LICENSE  = NumPy Developers
 
-# Requires gcc>=9.3 to build sucesfully
-# Using patch to allow DSM-7.1 gcc-8.5 compatibility
-REQUIRED_MIN_DSM = 7.1
-REQUIRED_MIN_SRM = 1.3
+# Upstream asks for gcc >= 9.3; 001-downgrade-gcc-minimum-version-to-85.patch
+# lowers that to the 8.5 this builds with.
+MIN_GCC_VERSION = 8.5
 
 include ../../mk/spksrc.common.mk
 
